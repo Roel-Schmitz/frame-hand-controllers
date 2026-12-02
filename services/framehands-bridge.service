@@ -1,0 +1,15 @@
+[Unit]
+Description=FrameHands PCVR Hand Skeleton UDP Bridge
+After=steamvr.service framehands-track.service
+Requisite=steamvr.service
+Wants=framehands-track.service
+PartOf=steamvr.service
+
+[Service]
+ExecStart=/usr/bin/python3 @ROOT@/controller/bridge/fh-pcvr-bridge.py --target 10.35.78.20 --target 192.168.178.60
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=steamvr.service

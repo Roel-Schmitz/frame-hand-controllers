@@ -6,6 +6,30 @@ on:
 permissions:
   contents: write
 jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure and build Windows x64 driver & overlays
+        run: |
+          cmake -S . -B build-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win64
+          ctest --test-dir build-win64 --output-on-failure
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: framehands-win64
+          path: |
+            build-win64/framehands_driver/
+            build-win64/framehands-overlay.exe
+            build-win64/openvr_api.dll
+            build-win64/InterVariable.ttf
+            build-win64/fh-sim.exe
+            scripts/install-windows.ps1
+            scripts/uninstall-windows.ps1
+            controller/bridge/fh-pcvr-bridge.py
+
   build:
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 90

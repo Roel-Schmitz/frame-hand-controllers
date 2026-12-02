@@ -22,6 +22,12 @@ cp -a "$root/pointer/driver/fh_pointer/". "$tmp/pointer/driver/fh_pointer/"
 cp "$root/pointer/build/driver_fh_pointer.so" "$tmp/pointer/driver/fh_pointer/bin/linuxarm64/"
 cp "$root/config/default.conf" "$tmp/config/"
 cp "$root/services/"*.service "$tmp/services/"
+mkdir -p "$tmp/controller/bridge" "$tmp/controller/build"
+cp "$root/controller/bridge/fh-pcvr-bridge.py" "$tmp/controller/bridge/"
+if [[ -d "$root/build-arm64/framehands_driver" ]]; then
+  cp -a "$root/build-arm64/framehands_driver" "$tmp/controller/build/"
+  cp "$root/build-arm64/framehands-overlay" "$root/build-arm64/fh-bridge" "$tmp/controller/build/"
+fi
 cp "$root/framehands" "$root/install.sh" "$root/uninstall.sh" "$root/README.md" "$root/LICENSE" "$tmp/"
 cp "$root/scripts/framehands-updater.py" "$tmp/scripts/"
 printf '%s\n' "${GITHUB_REF_NAME:-v0.0.0}" > "$tmp/.framehands-release-tag"

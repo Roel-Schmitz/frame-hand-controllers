@@ -9,3 +9,6 @@ make -C "$root/hands" all
 bash "$root/renderer/build.sh"
 bash "$root/pointer/build.sh"
 bash "$root/dashboard/build.sh"
+cmake -S "$root" -B "$root/build-arm64" -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build "$root/build-arm64"
+ctest --test-dir "$root/build-arm64" --output-on-failure

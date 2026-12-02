@@ -1,0 +1,6 @@
+{
+  "driver_framehands": {
+    "enable": true,
+    "loadPriority": 950
+  }
+}

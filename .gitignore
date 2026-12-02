@@ -1,5 +1,7 @@
 build/
+build-*/
 dist/
+third_party/openvr/
 __pycache__/
 *.pyc
 *.raw
