@@ -231,6 +231,7 @@ public:
             WriteLiveSnapshot(nowMs, captureHmd, activeFrame);
             WriteTelemetry(streamFresh, tracked, route, btns, blink);
         }
+        RecordFlightEvents(now, activeFrame, route, aims, btns, dorsalMask);
     }
 
     bool ShouldBlockStandbyMode() override { return false; }
@@ -467,6 +468,72 @@ private:
         if (f) f.write(reinterpret_cast<const char *>(&tm), sizeof(tm));
     }
 
+    void AppendEventLog(const char *line) {
+        const auto logPath = std::filesystem::path(DefaultDataDir()) / "vr_events.log";
+        std::error_code ec;
+        if (std::filesystem::exists(logPath, ec) && std::filesystem::file_size(logPath, ec) > 1024 * 1024) {
+            std::filesystem::rename(logPath, logPath.string() + ".old", ec);
+        }
+        std::ofstream out(logPath, std::ios::app);
+        if (out) out << line << "\n";
+    }
+
+    void RecordFlightEvents(double nowSec,
+                            const WireFrame &wf,
+                            const RoutingDecision &route,
+                            const AimResult aims[2],
+                            const ControllerButtonState btns[2],
+                            const uint32_t dorsalMask[2]) {
+        char buf[320];
+        for (int s = 0; s < 2; ++s) {
+            const char *sideName = (s == 1) ? "RIGHT" : "LEFT";
+            const WireHand &wh = wf.hands[s];
+            const bool inZone = btns[s].in_active_zone;
+
+            if (inZone != prev_log_zone_[s]) {
+                std::snprintf(buf, sizeof(buf),
+                    "[%.2fs] %s %s (tracked=%d stereo=%d conf=%.2f pos=%.2f,%.2f,%.2f)",
+                    nowSec, sideName, inZone ? "ZONE_ENTER" : "ZONE_EXIT",
+                    int(wh.tracked), int(wh.stereo), wh.confidence,
+                    wh.pts[5][0], wh.pts[5][1], wh.pts[5][2]);
+                AppendEventLog(buf);
+                prev_log_zone_[s] = inZone;
+            }
+            if (btns[s].trigger_click != prev_log_trig_[s]) {
+                std::snprintf(buf, sizeof(buf),
+                    "[%.2fs] %s TRIGGER_%s (pinch_d=%.1fmm frozen=%d drag=%d pos=%.2f,%.2f,%.2f)",
+                    nowSec, sideName, btns[s].trigger_click ? "CLICK" : "RELEASE",
+                    wh.pinch_d[0] * 1000.f, int(aims[s].frozen_for_pinch), int(aims[s].dragging),
+                    wh.pts[8][0], wh.pts[8][1], wh.pts[8][2]);
+                AppendEventLog(buf);
+                prev_log_trig_[s] = btns[s].trigger_click;
+            }
+            if (dorsalMask[s] != prev_log_dorsal_[s]) {
+                std::snprintf(buf, sizeof(buf), "[%.2fs] %s DORSAL_BTN mask=0x%x", nowSec, sideName, dorsalMask[s]);
+                AppendEventLog(buf);
+                prev_log_dorsal_[s] = dorsalMask[s];
+            }
+            if (route.physical_busy[s] != prev_log_phys_[s]) {
+                std::snprintf(buf, sizeof(buf), "[%.2fs] %s PHYSICAL_%s (virt_connected=%d)",
+                    nowSec, sideName, route.physical_busy[s] ? "BUSY_YIELD" : "IDLE_RESUME",
+                    int(route.virtual_connected[s]));
+                AppendEventLog(buf);
+                prev_log_phys_[s] = route.physical_busy[s];
+            }
+        }
+        if (nowSec - last_summary_log_sec_ >= 5.0) {
+            last_summary_log_sec_ = nowSec;
+            std::snprintf(buf, sizeof(buf),
+                "[%.2fs] SUMMARY pkts=%llu sender=%s aim=%s mode=%s virt=(%d,%d) zone=(%d,%d) trig=(%.2f,%.2f)",
+                nowSec, static_cast<unsigned long long>(packets_received_), last_sender_ip_,
+                AimModeName(settings_.aim_mode), HandModeName(settings_.hand_mode),
+                int(route.virtual_connected[0]), int(route.virtual_connected[1]),
+                int(btns[0].in_active_zone), int(btns[1].in_active_zone),
+                btns[0].trigger_value, btns[1].trigger_value);
+            AppendEventLog(buf);
+        }
+    }
+
     Settings settings_{};
     VirtualController *left_ = nullptr;
     VirtualController *right_ = nullptr;
@@ -491,6 +558,12 @@ private:
 
     uint32_t cached_dorsal_mask_[2] = {0, 0};
     uint32_t prev_dorsal_mask_[2] = {0, 0};
+
+    bool prev_log_zone_[2] = {false, false};
+    bool prev_log_trig_[2] = {false, false};
+    bool prev_log_phys_[2] = {false, false};
+    uint32_t prev_log_dorsal_[2] = {0, 0};
+    double last_summary_log_sec_ = -10.0;
 
     std::deque<std::pair<double, Pose3D>> hmd_history_;
 };

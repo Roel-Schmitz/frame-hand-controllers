@@ -28,10 +28,15 @@ struct ControllerButtonState {
     bool  joystick_click = false;
     bool  joystick_touch = false;
 
-    // Meta-gesture events fired this tick
+    // Diagnostics & Meta-gesture events
+    bool  in_active_zone = false;
     bool  swap_active_hand_event = false;
     bool  palm_double_pinch_event = false;
 };
+
+// Returns true when `hand` (in HMD-local space) is inside the valid frontal interaction volume
+// with anatomically plausible palm proportions (rejecting peripheral/behind-head mono collapses).
+bool IsHandInActiveZone(const WireHand &hand);
 
 class GestureEngine {
 public:
@@ -43,7 +48,6 @@ public:
                                double nowSec,
                                const Settings &settings);
 
-    // Helper: returns true if the palm of `hand` is facing toward the HMD origin (within ~60 deg).
     static bool IsPalmFacingHmd(int side, const WireHand &hand);
 
 private:
@@ -51,22 +55,21 @@ private:
 
     bool initialized_ = false;
     uint32_t last_hand_id_ = 0;
+    bool pinch_armed_ = false;  // Must observe open thumb-index in active zone before firing a new pinch!
+    double candidate_below_since_ = -1.0;
 
     ActivePinch latched_pinch_ = ActivePinch::None;
     bool grip_clicked_ = false;
     bool system_held_ = false;
     double system_pinch_since_ = 0.0;
 
-    // Virtual joystick anchor
     bool stick_active_ = false;
     Vec3 stick_origin_local_{};
 
-    // Active-hand swap gesture detectors
     bool prev_index_pinch_ = false;
     double last_palm_pinch_sec_ = -10.0;
     double last_swap_fire_sec_ = -10.0;
 
-    // Wrist-flip state: 0=idle, 1=saw_palm_up, 2=returned_palm_down
     int flip_stage_ = 0;
     double flip_stage_sec_ = 0.0;
 };

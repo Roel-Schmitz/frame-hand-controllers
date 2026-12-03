@@ -47,12 +47,12 @@ struct Settings {
     bool controller_toggle_gesture = true;  // Both-palms double-pinch toggles virtual controllers on/off
 
     AimMode aim_mode = AimMode::FingerIndex;
-    int smoothness = 45;                    // 0..100
+    int smoothness = 62;                    // 0..100 (higher default for steadier laser)
     bool pinch_stabilization = true;        // Freezes aim ray as fingers close so pinch never pulls laser off buttons
-    float pinch_begin_m = 0.025f;
-    float pinch_end_m   = 0.036f;
+    float pinch_begin_m = 0.020f;           // Firm intentional thumb-index contact (20 mm)
+    float pinch_end_m   = 0.033f;           // Clean release hysteresis (33 mm)
 
-    bool full_gestures_enabled  = true;     // Middle/Ring/Pinky pinches + 3-finger Grip + Virtual Joystick
+    bool full_gestures_enabled  = false;    // Off by default so extra curled fingers don't fire multiple actions at once
     bool dorsal_buttons_enabled = true;     // Back-of-hand virtual buttons poked by opposite index finger
     bool eye_blink_enabled      = false;    // Experimental OSC 9015 per-eye wink/blink hook (off by default)
 

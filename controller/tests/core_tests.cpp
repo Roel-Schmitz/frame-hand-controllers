@@ -147,13 +147,28 @@ static void TestPinchStabilizationAndDragUnlock() {
 
 static void TestFullGestureMatrixAndRouter() {
     Settings s{};
+    s.full_gestures_enabled = true;
     GestureEngine gest{};
     WireHand h = MakeOpenRightHand();
+    // Arm pinch by presenting open fingers in active zone first
+    gest.Step(1, h, 0.90, s);
+
+    // 0. Peripheral/behind-cheek hand (z = +0.04m, matching false pinch log) MUST be rejected!
+    WireHand cheekHand = h;
+    SetPt(cheekHand, 5, -0.24, -0.01, +0.04);
+    SetPt(cheekHand, 9, -0.24, -0.01, +0.04);
+    cheekHand.pinch_d[0] = 0.012f;
+    auto bCheek = gest.Step(1, cheekHand, 0.95, s);
+    assert(!bCheek.in_active_zone && !bCheek.trigger_click && bCheek.trigger_value == 0.f);
+
+    // Re-arm open right hand in frontal zone
+    gest.Step(1, h, 0.98, s);
 
     // 1. Middle pinch -> Secondary (B/Y)
     h.pinch_d[0] = 0.08f;
-    h.pinch_d[1] = 0.018f;
-    auto b1 = gest.Step(1, h, 1.0, s);
+    h.pinch_d[1] = 0.016f;
+    gest.Step(1, h, 1.00, s);
+    auto b1 = gest.Step(1, h, 1.03, s);
     assert(b1.secondary_click && !b1.trigger_click);
 
     // release
@@ -162,11 +177,13 @@ static void TestFullGestureMatrixAndRouter() {
 
     // 2. Ring pinch -> Primary (A/X)
     SetPt(h, 4, 0.17, -0.10, -0.435);  // thumb near ring tip (16)
-    auto b2 = gest.Step(1, h, 1.10, s);
+    gest.Step(1, h, 1.08, s);
+    auto b2 = gest.Step(1, h, 1.11, s);
     assert(b2.primary_click && !b2.secondary_click);
 
     // 3. 3-Finger Grip (Middle, Ring, Pinky curled near wrist; Index still extended!)
     h = MakeOpenRightHand();
+    gest.Step(1, h, 1.15, s);
     SetPt(h, 12, 0.15, -0.14, -0.33);
     SetPt(h, 16, 0.17, -0.14, -0.33);
     SetPt(h, 20, 0.19, -0.14, -0.33);
@@ -174,8 +191,9 @@ static void TestFullGestureMatrixAndRouter() {
     assert(b3.grip_click && !b3.trigger_click);
 
     // Pull Index Trigger WHILE holding 3-finger Grip!
-    h.pinch_d[0] = 0.019f;
-    auto b4 = gest.Step(1, h, 1.25, s);
+    h.pinch_d[0] = 0.016f;
+    gest.Step(1, h, 1.23, s);
+    auto b4 = gest.Step(1, h, 1.26, s);
     assert(b4.grip_click && b4.trigger_click);
 
     // 4. Single-Hand Mode Swap via ControllerRouter
@@ -212,25 +230,38 @@ static void TestDorsalButtonsAndEyeWink() {
     // Left hand held in front of eyes with BACK of hand facing HMD (+Z dorsal normal in HMD space)
     WireHand left{};
     left.tracked = 1;
+    left.stereo = 1;
+    left.confidence = 0.95f;
     left.id = 10;
     SetPt(left, 0,  -0.10, -0.10, -0.32);  // wrist
-    SetPt(left, 5,  -0.06, -0.02, -0.32);  // index mcp (+X right, +Y up -> Cross(across=+X, fwd=+Y) = +Z toward HMD!)
+    SetPt(left, 5,  -0.06, -0.02, -0.32);  // index mcp
     SetPt(left, 9,  -0.10, -0.01, -0.32);  // middle mcp
     SetPt(left, 13, -0.13, -0.02, -0.32);  // ring mcp
     SetPt(left, 17, -0.15, -0.03, -0.32);  // pinky mcp
 
     WireHand right = MakeOpenRightHand();
     DorsalHitTester dorsal{};
-    auto d0 = dorsal.Step(0, left, right, hmd);
+    auto d0 = dorsal.Step(0, left, right, hmd, 2.0);
     assert(d0.visible);
 
-    // Poke top-left quadrant (Primary: X/A) with Right hand's index fingertip (pts[8])
+    // Move Right index fingertip within 8 cm of Left dorsal panel -> locks panel in 3D space!
     const Vec3 pOrigin = d0.world_pose.pos - hmd.pos;
     const Vec3 panelX = Rotate(d0.world_pose.rot, {1.0, 0.0, 0.0});
     const Vec3 panelY = Rotate(d0.world_pose.rot, {0.0, 1.0, 0.0});
-    const Vec3 target = pOrigin - panelX * 0.010 + panelY * 0.010;  // top-left, depth = 0.0 (touching surface!)
-    SetPt(right, 8, target.x, target.y, target.z);
-    auto d1 = dorsal.Step(0, left, right, hmd);
+    const Vec3 panelZ = Rotate(d0.world_pose.rot, {0.0, 0.0, 1.0});
+    const Vec3 approach = pOrigin - panelX * 0.010 + panelY * 0.010 + panelZ * 0.060;
+    SetPt(right, 8, approach.x, approach.y, approach.z);
+    auto dLock = dorsal.Step(0, left, right, hmd, 2.05);
+    assert(dLock.visible && dLock.pose_locked);
+
+    // Now COMPLETELY OCCLUDE the bottom (left) hand (`left.tracked = 0`) as the right hand pokes it!
+    // Panel must NOT jump away or disappear—it stays anchored and registers the poke!
+    WireHand occludedLeft{};
+    occludedLeft.tracked = 0;
+    const Vec3 pokePt = pOrigin - panelX * 0.010 + panelY * 0.010;
+    SetPt(right, 8, pokePt.x, pokePt.y, pokePt.z);
+    auto d1 = dorsal.Step(0, occludedLeft, right, hmd, 2.10);
+    assert(d1.visible && d1.pose_locked);
     assert((d1.just_clicked_mask & (1u << DorsalBtn_Primary)) != 0);
 
     // Eye wink test: natural bilateral blink (<150ms) ignored; deliberate left wink (>=200ms) fires once

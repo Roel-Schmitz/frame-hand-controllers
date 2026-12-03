@@ -76,7 +76,10 @@ RoutingDecision ControllerRouter::Step(Settings &settings,
         out.physical_busy[s] = (nowSec < phys_busy_until_[s]);
     }
 
-    // Decide virtual controller connection per side
+    // Decide virtual controller connection per side.
+    // IMPORTANT: Keep `virtual_connected[s]` stable regardless of momentary hand camera dropouts!
+    // Changing `virtual_connected` toggles `deviceIsConnected` & `RoleHint`, which causes SteamVR to reload bindings.
+    // Camera dropouts are handled cleanly via `poseIsValid = false` (`Running_OutOfRange`) in VirtualController.
     for (int s = 0; s < 2; ++s) {
         const bool userVirtualOn = (s == 0) ? settings.virtual_left_enabled : settings.virtual_right_enabled;
         if (!userVirtualOn) {
@@ -88,17 +91,11 @@ RoutingDecision ControllerRouter::Step(Settings &settings,
             continue;
         }
 
-        const bool hasAimSource = (settings.aim_mode == AimMode::HeadGaze)
-                                      ? (handTracked[s] || handTracked[1 - s] || settings.switching_policy == SwitchingPolicy::AlwaysOn)
-                                      : (handTracked[s] || settings.switching_policy == SwitchingPolicy::AlwaysOn);
-
         switch (settings.switching_policy) {
             case SwitchingPolicy::AutoYield:
-                out.virtual_connected[s] = hasAimSource && !out.physical_busy[s];
+                out.virtual_connected[s] = !out.physical_busy[s];
                 break;
             case SwitchingPolicy::Manual:
-                out.virtual_connected[s] = hasAimSource;
-                break;
             case SwitchingPolicy::AlwaysOn:
                 out.virtual_connected[s] = true;
                 break;

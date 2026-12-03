@@ -164,6 +164,21 @@ bool ReadSnapshot(LiveHandSnapshot &out) {
     return true;
 }
 
+bool IsSteamLinkStreamingClientActive() {
+#ifdef _WIN32
+    return false;
+#else
+    const uint32_t pid = vr::VRApplications()->GetCurrentSceneProcessId();
+    if (pid == 0) return false;
+    std::ifstream comm("/proc/" + std::to_string(pid) + "/comm");
+    std::string name;
+    if (std::getline(comm, name) && name.find("vrlink") != std::string::npos) {
+        return true;
+    }
+    return false;
+#endif
+}
+
 void WriteDorsalState(uint64_t nowMs, const uint32_t mask[2]) {
     DorsalInputState st{};
     st.timestamp_ms = nowMs;
@@ -437,7 +452,7 @@ int main(int argc, char **argv) {
     vr::VROverlay()->CreateOverlay("framehands.dorsal.right", "FrameHands Dorsal Right", &dorsalOvr[1]);
     for (int s = 0; s < 2; ++s) {
         if (dorsalOvr[s] != vr::k_ulOverlayHandleInvalid) {
-            vr::VROverlay()->SetOverlayWidthInMeters(dorsalOvr[s], 0.048f);
+            vr::VROverlay()->SetOverlayWidthInMeters(dorsalOvr[s], 0.054f);
             vr::VROverlay()->HideOverlay(dorsalOvr[s]);
         }
     }
@@ -464,10 +479,10 @@ int main(int argc, char **argv) {
                 if (ev.eventType == vr::VREvent_Quit) goto shutdown_clean;
                 if (ev.eventType == vr::VREvent_MouseButtonDown) {
                     const float mx = ev.data.mouse.x;
-                    // OpenVR mouse Y can be bottom-up in raw texture overlays; check and normalize
+                    // OpenVR dashboard GL mouse coordinates have Y=0 at bottom (see framehands-dashboard.cpp:581)
                     const float my = float(kDashH) - ev.data.mouse.y;
                     LoadSettings(settings);
-                    if (HandleDashboardClick(mx, my, settings) || HandleDashboardClick(mx, ev.data.mouse.y, settings)) {
+                    if (HandleDashboardClick(mx, my, settings)) {
                         SaveSettings(settings);
                         dashDirty = true;
                     }
@@ -483,23 +498,18 @@ int main(int argc, char **argv) {
             LoadSettings(settings);
             ReadTelemetry(tm);
             RenderDashboard(dashCanvas, font, settings, tm);
-            // Flip vertically for OpenVR SetOverlayRaw bottom-left UV convention if needed:
-            // Note: stb_truetype top-down matches framehands-dashboard.cpp when uploaded top-down ONLY if flipped or matched.
-            std::vector<uint8_t> flipped(dashCanvas.px.size());
-            const size_t stride = size_t(kDashW * 4);
-            for (int y = 0; y < kDashH; ++y) {
-                std::memcpy(&flipped[size_t(y) * stride], &dashCanvas.px[size_t(kDashH - 1 - y) * stride], stride);
-            }
-            vr::VROverlay()->SetOverlayRaw(dashMain, flipped.data(), kDashW, kDashH, 4);
+            // SetOverlayRaw expects top-down rows directly (matching framehands-dashboard.cpp:478)
+            vr::VROverlay()->SetOverlayRaw(dashMain, dashCanvas.px.data(), kDashW, kDashH, 4);
             dashDirty = false;
             lastDashRefresh = nowTp;
         }
 
-        // Update Back-of-Hand Virtual Buttons
+        // Update Back-of-Hand Virtual Buttons (suppress on headset side while vrlink streams PCVR to avoid double panels)
         uint32_t outDorsalMask[2] = {0, 0};
         LiveHandSnapshot snap{};
-        const bool snapValid = settings.dorsal_buttons_enabled && ReadSnapshot(snap) &&
-                               (nowMs >= snap.timestamp_ms && (nowMs - snap.timestamp_ms) <= 250);
+        const double nowSec = std::chrono::duration<double>(nowTp.time_since_epoch()).count();
+        const bool snapValid = settings.dorsal_buttons_enabled && !IsSteamLinkStreamingClientActive() &&
+                               ReadSnapshot(snap) && (nowMs >= snap.timestamp_ms && (nowMs - snap.timestamp_ms) <= 250);
         for (int s = 0; s < 2; ++s) {
             if (dorsalOvr[s] == vr::k_ulOverlayHandleInvalid) continue;
             if (!snapValid) {
@@ -507,7 +517,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             const DorsalPanelState dst = dorsalTester[s].Step(
-                s, snap.frame.hands[s], snap.frame.hands[1 - s], snap.capture_hmd);
+                s, snap.frame.hands[s], snap.frame.hands[1 - s], snap.capture_hmd, nowSec);
             if (!dst.visible) {
                 vr::VROverlay()->HideOverlay(dorsalOvr[s]);
                 continue;
@@ -519,11 +529,7 @@ int main(int argc, char **argv) {
                 lastHovered[s] = dst.hovered_btn;
                 lastPressed[s] = dst.pressed_mask;
                 RenderDorsalPanel(dorsalCanvas[s], font, s, dst.hovered_btn, dst.pressed_mask);
-                std::vector<uint8_t> flipped(dorsalCanvas[s].px.size());
-                for (int y = 0; y < 256; ++y) {
-                    std::memcpy(&flipped[size_t(y) * 1024], &dorsalCanvas[s].px[size_t(255 - y) * 1024], 1024);
-                }
-                vr::VROverlay()->SetOverlayRaw(dorsalOvr[s], flipped.data(), 256, 256, 4);
+                vr::VROverlay()->SetOverlayRaw(dorsalOvr[s], dorsalCanvas[s].px.data(), 256, 256, 4);
             }
             vr::VROverlay()->ShowOverlay(dorsalOvr[s]);
         }

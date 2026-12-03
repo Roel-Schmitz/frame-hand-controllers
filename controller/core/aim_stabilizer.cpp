@@ -1,4 +1,5 @@
 #include "core/aim_stabilizer.h"
+#include "core/gesture_engine.h"
 
 #include <algorithm>
 #include <cmath>
@@ -143,9 +144,10 @@ AimResult AimStabilizer::Step(int side,
     }
 
     // 2. Finger / Hand Ray Modes
-    if (!hand.tracked) {
-        // Hold last valid pose briefly (90 ms) across 1-2 dropped camera frames so laser doesn't blink
-        if (initialized_ && (nowSec - last_valid_sec_) < 0.090) {
+    const bool inZone = IsHandInActiveZone(hand);
+    if (!inZone) {
+        // Coast smoothly for 240 ms across brief camera occlusions so the laser doesn't blink
+        if (initialized_ && (nowSec - last_valid_sec_) < 0.240) {
             res.valid = true;
             res.ray_pose = last_output_pose_;
             res.grip_pose = last_grip_pose_;

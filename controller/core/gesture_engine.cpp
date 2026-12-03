@@ -5,17 +5,36 @@
 
 namespace fh {
 
+bool IsHandInActiveZone(const WireHand &hand) {
+    if (!hand.tracked || hand.confidence < 0.35f) return false;
+    const Vec3 w   = FromFloat3(hand.pts[0]);
+    const Vec3 p5  = FromFloat3(hand.pts[5]);
+    const Vec3 p9  = FromFloat3(hand.pts[9]);
+    const Vec3 p17 = FromFloat3(hand.pts[17]);
+    const Vec3 knuckle = (p5 + p9) * 0.5;
+
+    // Must be genuinely in front of the headset (-Z is forward; reject hands at/behind cheeks or down at hips)
+    if (knuckle.z > -0.14 || knuckle.z < -1.10) return false;
+    if (knuckle.y < -0.48 || knuckle.y > 0.45) return false;
+    const double forwardDist = -knuckle.z;
+    if (std::abs(knuckle.x) > forwardDist * 1.55 + 0.10) return false;
+
+    // Reject collapsed peripheral single-camera hallucinations via anatomical palm size check
+    const double palmWidth  = Length(p17 - p5);
+    const double palmLength = Length(p9 - w);
+    if (palmWidth < 0.028 || palmWidth > 0.15 || palmLength < 0.035 || palmLength > 0.18) return false;
+    return true;
+}
+
 void GestureEngine::Reset() {
     *this = GestureEngine{};
 }
 
-// Computes palm normal pointing OUT of the palm (toward what the palm faces) in HMD-local space.
 static Vec3 PalmFacingNormalLocal(int side, const WireHand &hand) {
     if (hand.fitted) {
         const float *jq = hand.joint_quat[0];
         const Quat q{jq[3], jq[0], jq[1], jq[2]};
         if (QuatDot(q, q) > 0.5) {
-            // In fh_hands_v2_t, wrist +Y is dorsal (back of hand) normal -> -Y is palm-facing normal!
             return Normalize(Rotate(Normalize(q), {0.0, -1.0, 0.0}));
         }
     }
@@ -32,16 +51,15 @@ static Vec3 PalmFacingNormalLocal(int side, const WireHand &hand) {
 bool GestureEngine::IsPalmFacingHmd(int side, const WireHand &hand) {
     if (!hand.tracked) return false;
     const Vec3 palmCenter = (FromFloat3(hand.pts[0]) + FromFloat3(hand.pts[5]) + FromFloat3(hand.pts[17])) * (1.0 / 3.0);
-    const Vec3 toHmd = Normalize(palmCenter * -1.0, {0.0, 0.0, 1.0});  // HMD is at (0,0,0) in HMD-local space
+    const Vec3 toHmd = Normalize(palmCenter * -1.0, {0.0, 0.0, 1.0});
     const Vec3 palmNormal = PalmFacingNormalLocal(side, hand);
-    return Dot(palmNormal, toHmd) > 0.48;  // within ~61 deg of facing eyes
+    return Dot(palmNormal, toHmd) > 0.48;
 }
 
 static double FingerCurlRatio(const WireHand &hand, int mcp, int tip) {
     const Vec3 w = FromFloat3(hand.pts[0]);
     const double knuckleLen = std::max(0.03, Length(FromFloat3(hand.pts[mcp]) - w));
     const double tipDist = Length(FromFloat3(hand.pts[tip]) - w);
-    // Open finger: tipDist / knuckleLen ~ 1.85..2.1; Closed fist: ~ 0.75..1.10
     return std::clamp((1.85 - (tipDist / knuckleLen)) / (1.85 - 1.08), 0.0, 1.0);
 }
 
@@ -50,19 +68,24 @@ ControllerButtonState GestureEngine::Step(int side,
                                           double nowSec,
                                           const Settings &settings) {
     ControllerButtonState out{};
-    if (!hand.tracked) {
+    if (!IsHandInActiveZone(hand)) {
         latched_pinch_ = ActivePinch::None;
+        pinch_armed_ = false;
+        candidate_below_since_ = -1.0;
         grip_clicked_ = false;
         system_held_ = false;
         stick_active_ = false;
         prev_index_pinch_ = false;
         return out;
     }
+    out.in_active_zone = true;
 
     if (!initialized_ || hand.id != last_hand_id_) {
         initialized_ = true;
         last_hand_id_ = hand.id;
         latched_pinch_ = ActivePinch::None;
+        pinch_armed_ = false;
+        candidate_below_since_ = -1.0;
         grip_clicked_ = false;
         system_held_ = false;
         stick_active_ = false;
@@ -88,7 +111,11 @@ ControllerButtonState GestureEngine::Step(int side,
     const double endM   = double(settings.pinch_end_m);
     const bool palmFacing = IsPalmFacingHmd(side, hand);
 
-    // 1. Three-finger Grip (Middle + Ring + Pinky curl), leaving Index free for independent Trigger pulls!
+    // Require seeing open fingers in the active zone before arming pinches (prevents entering-FOV false clicks!)
+    if (dIndex >= endM) {
+        pinch_armed_ = true;
+    }
+
     const double curlIndex  = FingerCurlRatio(hand, 5, 8);
     const double curlMiddle = FingerCurlRatio(hand, 9, 12);
     const double curlRing   = FingerCurlRatio(hand, 13, 16);
@@ -96,15 +123,14 @@ ControllerButtonState GestureEngine::Step(int side,
     const double threeFingerCurl = (curlMiddle + curlRing + curlPinky) / 3.0;
 
     if (settings.full_gestures_enabled) {
-        out.grip_value = float(std::clamp((threeFingerCurl - 0.25) / 0.65, 0.0, 1.0));
-        out.grip_touch = out.grip_value > 0.15f;
-        if (!grip_clicked_ && threeFingerCurl >= 0.78) grip_clicked_ = true;
-        else if (grip_clicked_ && threeFingerCurl <= 0.55) grip_clicked_ = false;
+        out.grip_value = float(std::clamp((threeFingerCurl - 0.30) / 0.62, 0.0, 1.0));
+        out.grip_touch = out.grip_value > 0.20f;
+        if (!grip_clicked_ && threeFingerCurl >= 0.82) grip_clicked_ = true;
+        else if (grip_clicked_ && threeFingerCurl <= 0.56) grip_clicked_ = false;
         out.grip_click = grip_clicked_;
     }
 
-    // 2. Thumb-on-Fist Virtual Joystick (active when all 4 fingers are curled into a fist: 3-finger grip + curled index)
-    const bool fourFingerFist = settings.full_gestures_enabled && grip_clicked_ && curlIndex >= 0.72 &&
+    const bool fourFingerFist = settings.full_gestures_enabled && grip_clicked_ && curlIndex >= 0.75 &&
                                 latched_pinch_ == ActivePinch::None;
     if (fourFingerFist) {
         const Vec3 indexSideAnchor = (FromFloat3(hand.pts[5]) + FromFloat3(hand.pts[6])) * 0.5;
@@ -114,32 +140,27 @@ ControllerButtonState GestureEngine::Step(int side,
             stick_origin_local_ = rel;
         }
         const Vec3 delta = rel - stick_origin_local_;
-        // Project thumb motion onto hand-local axes (+X across knuckles, +Y forward along wrist->knuckle)
         const Vec3 w = FromFloat3(hand.pts[0]);
         const Vec3 fwdAxis = Normalize(FromFloat3(hand.pts[9]) - w, {0.0, 0.0, -1.0});
         const Vec3 rightAxis = Normalize(FromFloat3(hand.pts[17]) - FromFloat3(hand.pts[5]), {1.0, 0.0, 0.0});
-        const double rawX = Dot(delta, rightAxis);
-        const double rawY = Dot(delta, fwdAxis);
         const auto applyDeadzone = [](double v) -> float {
-            const double dz = 0.005, maxR = 0.024;
+            const double dz = 0.006, maxR = 0.025;
             if (std::abs(v) <= dz) return 0.f;
             const double sign = v >= 0.0 ? 1.0 : -1.0;
             return float(sign * std::clamp((std::abs(v) - dz) / (maxR - dz), 0.0, 1.0));
         };
-        out.joystick_x = applyDeadzone(rawX);
-        out.joystick_y = applyDeadzone(rawY);
+        out.joystick_x = applyDeadzone(Dot(delta, rightAxis));
+        out.joystick_y = applyDeadzone(Dot(delta, fwdAxis));
         out.joystick_touch = true;
-        out.joystick_click = Length(thumbTip - FromFloat3(hand.pts[6])) < 0.020;
+        out.joystick_click = Length(thumbTip - FromFloat3(hand.pts[6])) < 0.018;
     } else {
         stick_active_ = false;
     }
 
-    // 3. Mutually-Exclusive Multi-Finger Pinch Latch (prevents adjacent fingers firing simultaneously)
     if (!fourFingerFist) {
-        // Release active pinch once distance exceeds hysteresis endM
         switch (latched_pinch_) {
             case ActivePinch::Index:
-                if (dIndex > endM && !(hand.gesture_flags & 1u)) latched_pinch_ = ActivePinch::None;
+                if (dIndex > endM) latched_pinch_ = ActivePinch::None;
                 break;
             case ActivePinch::Middle:
                 if (dMiddle > endM) latched_pinch_ = ActivePinch::None;
@@ -154,64 +175,70 @@ ControllerButtonState GestureEngine::Step(int side,
                 break;
         }
 
-        // Acquire new pinch if none latched: pick closest fingertip below beginM
-        if (latched_pinch_ == ActivePinch::None) {
+        if (latched_pinch_ == ActivePinch::None && pinch_armed_) {
             double bestDist = beginM;
             ActivePinch candidate = ActivePinch::None;
 
-            if (dIndex <= bestDist || (hand.gesture_flags & 1u)) {
-                bestDist = std::min(dIndex, beginM);
+            // Do NOT fire index pinch if all 4 fingers are balled into a fist
+            if (dIndex <= bestDist && !(threeFingerCurl > 0.80 && curlIndex > 0.78)) {
+                bestDist = dIndex;
                 candidate = ActivePinch::Index;
             }
             if (settings.full_gestures_enabled && !grip_clicked_) {
-                if (dMiddle < bestDist - 0.002) {
+                if (dMiddle < bestDist - 0.003) {
                     bestDist = dMiddle;
                     candidate = ActivePinch::Middle;
                 }
-                if (dRing < bestDist - 0.002) {
+                if (dRing < bestDist - 0.003) {
                     bestDist = dRing;
                     candidate = ActivePinch::Ring;
                 }
-                // Pinky pinch -> System/Menu ONLY when palm faces headset to avoid accidental dashboard pops
-                if (palmFacing && dPinky <= beginM + 0.003 && dPinky < bestDist) {
+                if (palmFacing && dPinky <= beginM + 0.002 && dPinky < bestDist) {
                     candidate = ActivePinch::Pinky;
                     system_pinch_since_ = nowSec;
                 }
             }
-            latched_pinch_ = candidate;
+
+            if (candidate != ActivePinch::None) {
+                if (candidate_below_since_ < 0.0) {
+                    candidate_below_since_ = nowSec;
+                }
+                // Confirm across >= 18 ms (or immediate on stereo high-confidence deep pinch) to reject 1-frame spikes
+                const bool deepStereo = (hand.stereo != 0 && hand.confidence >= 0.75f && bestDist <= beginM * 0.92);
+                if (deepStereo || (nowSec - candidate_below_since_) >= 0.018) {
+                    latched_pinch_ = candidate;
+                    candidate_below_since_ = -1.0;
+                }
+            } else {
+                candidate_below_since_ = -1.0;
+            }
         }
     }
 
-    // Map Trigger analog pull + click
-    const double pullStart = 0.065;
-    if (!fourFingerFist && (latched_pinch_ == ActivePinch::None || latched_pinch_ == ActivePinch::Index)) {
-        out.trigger_value = float(std::clamp((pullStart - dIndex) / std::max(0.015, pullStart - beginM), 0.0, 1.0));
-        out.trigger_touch = out.trigger_value > 0.12f;
+    // Keep analog trigger zeroed above 48 mm so SteamVR compositor `LockMousePosition` (0.10 threshold)
+    // and games with hair-trigger analog bindings NEVER fire while fingers are simply relaxed!
+    const double pullStart = 0.046;
+    if (pinch_armed_ && !fourFingerFist && (latched_pinch_ == ActivePinch::None || latched_pinch_ == ActivePinch::Index)) {
+        out.trigger_value = float(std::clamp((pullStart - dIndex) / std::max(0.012, pullStart - beginM), 0.0, 0.85));
+        out.trigger_touch = out.trigger_value > 0.25f;
     }
     if (latched_pinch_ == ActivePinch::Index) {
         out.trigger_click = true;
         out.trigger_touch = true;
         out.trigger_value = 1.0f;
     } else if (latched_pinch_ == ActivePinch::Middle) {
-        out.secondary_click = true;  // B on Right, Y on Left
+        out.secondary_click = true;
         out.secondary_touch = true;
     } else if (latched_pinch_ == ActivePinch::Ring) {
-        out.primary_click = true;    // A on Right, X on Left
+        out.primary_click = true;
         out.primary_touch = true;
     } else if (latched_pinch_ == ActivePinch::Pinky) {
-        if (palmFacing && (nowSec - system_pinch_since_) >= 0.18) {
+        if (palmFacing && (nowSec - system_pinch_since_) >= 0.20) {
             system_held_ = true;
         }
         out.system_click = system_held_;
     }
 
-    // Touch proximity hints for face buttons
-    if (settings.full_gestures_enabled && !fourFingerFist) {
-        if (dMiddle < 0.042) out.secondary_touch = true;
-        if (dRing < 0.042)   out.primary_touch = true;
-    }
-
-    // 4. Meta-Gestures: Palm-Facing Double Pinch & Wrist Flip for Active-Hand / Controller-Set Switching
     const bool indexNow = (latched_pinch_ == ActivePinch::Index);
     if (indexNow && !prev_index_pinch_ && palmFacing) {
         if ((nowSec - last_palm_pinch_sec_) <= 0.48 && (nowSec - last_swap_fire_sec_) > 0.80) {

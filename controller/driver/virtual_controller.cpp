@@ -26,8 +26,6 @@ vr::EVRInitError VirtualController::Activate(uint32_t objectId) {
     auto *vrProps = vr::VRProperties();
     props_ = vrProps->TrackedDeviceToPropertyContainer(objectId);
 
-    // Emulate Oculus Touch so 100% of OpenVR Legacy (Whirligig), SteamVR Input, and OpenXR games
-    // work out-of-the-box without touching physical Steam Frame `frame_controller` bindings.
     vrProps->SetStringProperty(props_, vr::Prop_TrackingSystemName_String, "oculus");
     vrProps->SetStringProperty(props_, vr::Prop_ManufacturerName_String, "Oculus");
     vrProps->SetStringProperty(props_, vr::Prop_ModelNumber_String,
@@ -37,18 +35,18 @@ vr::EVRInitError VirtualController::Activate(uint32_t objectId) {
                                side_ == 1 ? "oculus/FH-VirtualHand-Right" : "oculus/FH-VirtualHand-Left");
     vrProps->SetStringProperty(props_, vr::Prop_ControllerType_String, "oculus_touch");
     vrProps->SetStringProperty(props_, vr::Prop_InputProfilePath_String, "{oculus}/input/touch_profile.json");
-    // Custom invisible render model with zero-tilt tip/aim transforms so /pose/raw, /pose/tip, and /pose/openxr_aim
-    // all align 1:1 with the fingertip / head-gaze ray and no bulky plastic mesh blocks tracked hands.
     vrProps->SetStringProperty(props_, vr::Prop_RenderModelName_String, "{framehands}/rendermodels/fh_hand_invisible");
 
     vrProps->SetInt32Property(props_, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_Controller);
-    vrProps->SetInt32Property(props_, vr::Prop_ControllerRoleHint_Int32, vr::TrackedControllerRole_OptOut);
-    vrProps->SetInt32Property(props_, vr::Prop_ControllerHandSelectionPriority_Int32, -1);
+    // Assign the Left/Right hand role ONCE at activation and NEVER churn Prop_ControllerRoleHint_Int32 per frame!
+    // Churning RoleHint or deviceIsConnected on brief camera dropouts triggers SteamVR "Too many binding loads" storms.
+    vrProps->SetInt32Property(props_, vr::Prop_ControllerRoleHint_Int32,
+                              side_ == 1 ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+    vrProps->SetInt32Property(props_, vr::Prop_ControllerHandSelectionPriority_Int32, 100);
     vrProps->SetBoolProperty(props_, vr::Prop_WillDriftInYaw_Bool, false);
     vrProps->SetBoolProperty(props_, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
     vrProps->SetBoolProperty(props_, vr::Prop_NeverTracked_Bool, false);
 
-    // Legacy axis hints for IVRSystem::GetControllerState callers
     vrProps->SetInt32Property(props_, vr::Prop_Axis0Type_Int32, vr::k_eControllerAxis_Joystick);
     vrProps->SetInt32Property(props_, vr::Prop_Axis1Type_Int32, vr::k_eControllerAxis_Trigger);
     vrProps->SetInt32Property(props_, vr::Prop_Axis2Type_Int32, vr::k_eControllerAxis_Trigger);
@@ -105,6 +103,7 @@ vr::EVRInitError VirtualController::Activate(uint32_t objectId) {
     pose_.deviceIsConnected = false;
     pose_.poseIsValid = false;
     pose_.result = vr::TrackingResult_Uninitialized;
+    role_claimed_ = true;
     reported_disconnected_ = false;
     first_inputs_sent_ = false;
     return vr::VRInitError_None;
@@ -133,40 +132,50 @@ void VirtualController::UpdateFrame(bool connected,
                                     const ControllerButtonState &buttons) {
     if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
 
-    const bool active = connected && aim.valid;
-    if (active != role_claimed_) {
-        const int32_t role = active
+    // `connected` ONLY changes when the user toggles the controller on/off in settings or switches
+    // Physical vs Virtual sets (NOT when a hand leaves camera view!).
+    // When `connected == true` and the hand is temporarily out of view (`!aim.valid`), we keep
+    // `deviceIsConnected = true` and set `poseIsValid = false` (OutOfRange) so SteamVR NEVER reloads bindings!
+    const bool poseValid = connected && aim.valid;
+
+    if (connected != role_claimed_) {
+        const int32_t role = connected
             ? (side_ == 1 ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand)
             : vr::TrackedControllerRole_OptOut;
         vr::VRProperties()->SetInt32Property(props_, vr::Prop_ControllerRoleHint_Int32, role);
-        vr::VRProperties()->SetInt32Property(props_, vr::Prop_ControllerHandSelectionPriority_Int32, active ? 100 : -1);
-        role_claimed_ = active;
+        vr::VRProperties()->SetInt32Property(props_, vr::Prop_ControllerHandSelectionPriority_Int32, connected ? 100 : -1);
+        role_claimed_ = connected;
     }
 
     vr::DriverPose_t p{};
     p.qWorldFromDriverRotation.w = 1.0;
     p.qDriverFromHeadRotation.w = 1.0;
-    p.deviceIsConnected = active;
-    p.poseIsValid = active;
-    p.result = active ? vr::TrackingResult_Running_OK : vr::TrackingResult_Uninitialized;
+    p.deviceIsConnected = connected;
+    p.poseIsValid = poseValid;
+    p.result = !connected ? vr::TrackingResult_Uninitialized
+             : poseValid  ? vr::TrackingResult_Running_OK
+                          : vr::TrackingResult_Running_OutOfRange;
 
-    if (active) {
+    if (poseValid) {
         p.vecPosition[0] = aim.ray_pose.pos.x;
         p.vecPosition[1] = aim.ray_pose.pos.y;
         p.vecPosition[2] = aim.ray_pose.pos.z;
         p.qRotation = {aim.ray_pose.rot.w, aim.ray_pose.rot.x, aim.ray_pose.rot.y, aim.ray_pose.rot.z};
     } else {
-        p.qRotation = {1.0, 0.0, 0.0, 0.0};
+        p.vecPosition[0] = pose_.vecPosition[0];
+        p.vecPosition[1] = pose_.vecPosition[1];
+        p.vecPosition[2] = pose_.vecPosition[2];
+        p.qRotation = pose_.qRotation.w != 0.0 ? pose_.qRotation : vr::HmdQuaternion_t{1.0, 0.0, 0.0, 0.0};
     }
     pose_ = p;
 
-    if (active || !reported_disconnected_) {
+    if (connected || !reported_disconnected_) {
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose_, sizeof(vr::DriverPose_t));
-        reported_disconnected_ = !active;
+        reported_disconnected_ = !connected;
     }
 
     auto *in = vr::VRDriverInput();
-    if (active) {
+    if (poseValid) {
         vr::HmdMatrix34_t identity{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
         vr::HmdMatrix34_t gripOffset = RelativeMatrix34(aim.ray_pose, aim.grip_pose);
         if (pose_tip_)     in->UpdatePoseComponent(pose_tip_, &identity, 0.0);
@@ -175,7 +184,7 @@ void VirtualController::UpdateFrame(bool connected,
         if (pose_xr_grip_) in->UpdatePoseComponent(pose_xr_grip_, &gripOffset, 0.0);
     }
 
-    const ControllerButtonState b = active ? buttons : ControllerButtonState{};
+    const ControllerButtonState b = poseValid ? buttons : ControllerButtonState{};
     auto updBool = [&](vr::VRInputComponentHandle_t h, bool cur, bool &prev) {
         if (h && (!first_inputs_sent_ || cur != prev)) {
             in->UpdateBooleanComponent(h, cur, 0.0);
